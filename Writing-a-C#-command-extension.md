@@ -17,7 +17,7 @@ A minimal extension `.csproj` is then just:
     <AssemblyName>Acme.Sample</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="AnalyseTool.Sdk" Version="1.4.*-*" />
+    <PackageReference Include="AnalyseTool.Sdk" Version="1.0.*-*" />
   </ItemGroup>
 </Project>
 ```
