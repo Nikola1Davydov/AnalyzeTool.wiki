@@ -2,7 +2,7 @@ AnalyseTool lets you add your own functionality without rebuilding the host. You
 
 This guide is for extension authors. It covers the two kinds of extension, the manifest, the C# command contract, the JS UI contract, and the build/deploy/reload loop.
 
-## 1. The mental model
+## The mental model
 
 There are two kinds of extension, and they play different roles:
 
