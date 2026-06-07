@@ -31,5 +31,3 @@ The dispatcher is **transport-neutral**: today the WebView2 bridge calls it; an 
 planned. Anything you write as an `IRevitTask` is automatically available to both — so **never**
 touch the WebView, the network, or transport details from inside a command. Return a
 serializable result; the transport delivers it.
-
-[Build,-deploy,-reload](https://github.com/Nikola1Davydov/AnalyzeTool/wiki/Build,-deploy,-reload)
