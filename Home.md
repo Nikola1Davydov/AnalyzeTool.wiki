@@ -24,7 +24,7 @@ your page  ──AT.invoke("acme.sample.Hello")──▶  WebView2 transport
                                                       ▼
                                               CommandDispatcher  ──▶  your IRevitTask
                                                       ▲
-(future) MCP / AI  ────────────────────────────────-─┘
+MCP / AI  ────────────────────────────────-─┘
 ```
 
 The dispatcher is **transport-neutral**: today the WebView2 bridge calls it; an MCP server is
