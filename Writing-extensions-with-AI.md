@@ -6,8 +6,9 @@
 > generate a correct extension in one shot.
 
 You are helping write **extensions for AnalyseTool**, a Revit 2025/2026/2027 add-in. Extensions add
-functionality **without rebuilding the host** — the user drops a folder into their extensions
-directory and clicks **Reload**.
+functionality **without rebuilding the host**: an extension is a folder of C# sources (and, if it wants,
+an HTML page) that AnalyseTool compiles inside Revit. Saving a file reloads the extension by itself; every
+folder has its own version history (git) that the user controls from the AnalyseTool window.
 
 ---
 
@@ -15,18 +16,52 @@ directory and clicks **Reload**.
 
 | Kind | Ships | Role | Use it |
 | --- | --- | --- | --- |
-| **C# command** | a `.dll` of `IRevitTask` classes | **ADDS** commands | **always — this is the default** |
+| **C# sources** | `.cs` files in a button folder that AnalyseTool compiles (§1.1, §5) | **ADDS** commands | **always — this is the default** |
 | **JS / UI** | an HTML page | **CONSUMES** commands via `AT.invoke(...)` | when the extension needs a page |
-| **Host-built** | `.cs` sources in `src\` the HOST compiles into the extension's `.dll` | ADDS commands | when there is no .NET SDK to build a project (§5) |
+| **C# project** | a `.dll` per Revit year the author builds (§4) | ADDS commands | only for NuGet packages with dependencies, native libraries, embedded resources or closed code — decide with §4.1 |
 
-**The principle:** C# extensions *add* commands to a shared dispatcher; JS pages *consume* them.
+**The principle:** C# extensions *add* commands to a shared pipeline; JS pages *consume* them.
 One folder can be C#-only, UI-only, or both.
 
-> **Every command extension is a DLL.** Either the author builds it (a C# project, §4) or the host
-> builds it from sources in the extension's `src\` folder (§5) — there is no third kind, and nothing compiles
-> loose `.cs` at load any more. For an extension a person will install and maintain, generate the C#
-> project: a build error is then something you can see and fix, and the per-year folders say which
-> Revit versions it supports.
+> **Sources are the default since AnalyseTool 2.0.** «New button» in Revit (or `CreateExtension` over MCP)
+> creates a button folder (§1.1) with `<Class>.cs` in it; AnalyseTool compiles it with its own Roslyn,
+> against the running Revit's API — no .NET SDK, no project, no DLL in the folder. The diff of a version is then
+> real code, one source serves every Revit year, and a saved edit runs a moment later. Ship a DLL only for what
+> sources cannot do: NuGet packages, closed code, XAML/resources.
+
+### 1.1 Where a button lives — tabs, panels, button folders (the default)
+
+New buttons are laid out as pyRevit does it: the folders ARE the ribbon.
+
+```
+%LOCALAPPDATA%\AnalyseTool\extensions\
+    Sheets.tab\                     a ribbon tab (a folder of the AnalyseTool pane)
+        bundle.json                 optional: { "name": "Sheets", "layout": ["Numbering.panel", "Output.panel"] }
+        _shared\*.cs                optional: C# every button of the tab compiles with
+        Numbering.panel\            a panel (a section of the folder in the pane)
+            bundle.json             optional: { "name": "Numbering", "layout": ["Renumber.pushbutton", "More.pulldown"] }
+            Renumber.pushbutton\    ONE button — everything it needs, and nothing else
+                bundle.json         { "name", "tooltip", "icon", "command": "Renumber" | "page": "index.html", "dockable" }
+                Renumber.cs         its C# (any *.cs in the folder, subfolders too)
+                index.html          its page, when it has one
+                AGENTS.md, CLAUDE.md, .gitignore
+                .git\               its own version history
+            More.pulldown\          a pulldown: its buttons are *.pushbutton folders inside
+```
+
+- **A button folder is an extension of its own**: id `<tab>.<button>` (`sheets.renumber`), command
+  `<tab>.<button>.<Class>` (`sheets.renumber.Renumber`) — in `AT.invoke` too. Its own build, its own versions.
+- `bundle.json` of a button is the button entry of §3 with two differences: `command` is the **class name only**, and
+  a page is `"page"` (not `entryHtml`). The tab and the panel are the folders it sits in — never a field.
+- **Order**: `layout` lists folder names (or names); what it does not list follows alphabetically. Without any
+  `bundle.json` the folder names are the names.
+- Moving a button = moving its folder (the pane does it, with its history). Into another tab its id changes, and
+  AnalyseTool rewrites the `AT.invoke` names in its pages.
+- **The 1.x layout stays**: a folder with a `plugin.json` (§3) is read as before, as one folder of the pane with all
+  its buttons (in the pane: a section of «Older buttons»). To move one of its buttons into a tab, call
+  `MoveExtensionButton` with `toId` = the tab id (`sheets.tab`): it becomes a button folder with its C#, its page
+  (as `index.html`) and a new history. Everything below about `plugin.json`, `src\` and versions applies to it; for a button folder, read
+  «the extension folder» as «the button folder».
 
 ---
 
@@ -69,21 +104,27 @@ namespace AnalyseTool.Sdk
     }
 
     // OPTIONAL (SDK 1.1+): implement alongside IRevitTask on a long-running command to report live
-    // progress. The host sets Progress before ExecuteAsync (null when nobody listens); from JS use
+    // progress. It only shows between SEVERAL RunInRevitAsync calls: inside one call Revit's thread is
+    // busy and nothing reaches the page until it returns. The host sets Progress before ExecuteAsync (null when nobody listens); from JS use
     // AT.invoke(cmd, payload, { onProgress: p => ... }) — p = { fraction, message }. Over MCP the same
     // reports reach the AI client as notifications/progress, and a command that runs longer than a
     // minute is handed back to the client as a job it collects with GetJobResult — so report progress:
     // an agent that sees movement waits instead of retrying.
     //
-    // RULE FOR ANYTHING THAT MAY TAKE MORE THAN A FEW SECONDS: work in CHUNKS. One RunInRevitAsync per
-    // chunk (say 50–200 elements), one Transaction per chunk, Progress?.Report between chunks. A single
-    // RunInRevitAsync holding one transaction for minutes freezes Revit for the person at it, cannot be
-    // cancelled until it ends, and shows no progress; chunks keep Revit responsive, let Cancel act
-    // between them, and cost nothing you cannot undo: wrap the chunks in a TransactionGroup and
-    // Assimilate() it at the end for ONE undo step. (Measured: 7,200 elements in 40-cell chunks took
-    // 131 s with a live window; in one transaction 189 s with Revit frozen throughout.)
-    // For the bar to animate, work in CHUNKS with one RunInRevitAsync per chunk and
-    // Progress?.Report(new ProgressInfo(done/total, "…")) between them.
+    // EVERY Transaction AND TransactionGroup STARTS AND ENDS INSIDE ONE RunInRevitAsync. Each call is
+    // one external event of Revit, and Revit rolls back whatever is still open when the event returns:
+    // a TransactionGroup started in one call and Assimilate()d in a later one throws «The Transaction
+    // group has not been started». No group, no transaction spans two calls — ever.
+    //
+    // So choose, per command:
+    // - ONE undo step (most commands: rename, renumber, set parameters): ONE RunInRevitAsync with one
+    //   Transaction (or a TransactionGroup with several transactions inside it, assimilated before the
+    //   lambda returns). Fine up to a few thousand elements — a few seconds.
+    // - Work of minutes: CHUNKS. One RunInRevitAsync per chunk (say 50–200 elements), one Transaction per
+    //   chunk, Progress?.Report(new ProgressInfo(done/total, "…")) and the cancellation check between
+    //   them. Revit stays responsive, Cancel acts between chunks, the bar moves — and every chunk is an
+    //   undo step of its own: say so to the user (or make the command idempotent, so running it again
+    //   finishes the job). One transaction for minutes freezes Revit and cannot be cancelled.
     public sealed record ProgressInfo(double Fraction, string? Message = null);
     public interface IProgressAware
     {
@@ -169,7 +210,7 @@ Call it from JS as `AT.invoke("acme.doors.CountDoors")`.
 
 ---
 
-## 3. The manifest — `plugin.json` (required, sits in the extension folder root)
+## 3. The manifest — `plugin.json` (DLL extensions, packages; a button of a tab has `bundle.json`, §1.1)
 
 ```json
 {
@@ -204,7 +245,9 @@ Call it from JS as `AT.invoke("acme.doors.CountDoors")`.
 | `ui.tab` / `ui.panel` | — | Ribbon placement. Default tab `"AnalyseTool"`, panel `"Extensions"`. |
 | `ui.button.name` | — | Button label (also the display name). |
 | `ui.button.command` | — | If set, clicking the button **runs this command** (shows the result in a dialog) instead of opening the HTML page. Use for command-only extensions that want a button. |
-| `ui.dockable` | — | `true` = the button shows the page inside AnalyseTool's shared **dockable pane** (docks like the Project Browser; click again = hide, another dockable button = switch content) instead of a separate window. |
+| `ui.button.ribbon` / `ui.button.pane` | — | `false` keeps the button off the Revit ribbon (a tile of the AnalyseTool pane only) or out of the pane (ribbon only). Both default to on. Use `"ribbon": false` for buttons used now and then, so the ribbon stays short. |
+| `ui.button.args` | — | The arguments the click passes to `command` — the JSON a page would send with `AT.invoke`, e.g. `{ "category": "OST_Doors" }`. Any pipeline command works, AnalyseTool's own too: `"command": "OpenWindow", "args": { "route": "/statistics" }`. AnalyseTool declares its own ribbon buttons exactly this way. |
+| `ui.dockable` | — | `true` = a **small interface**: the page opens inside the AnalyseTool pane (a screen with ‹ back to its folder), in a frame that provides `AT.invoke`. Without it (the default) a page opens in its own window. Rule: a few fields and a button → `dockable: true`; a big table, a report, a comparison → a window. A command that only needs a few values needs no page at all: give it an `InputType` and the pane builds the form from its schema. |
 | `schema` | — | Manifest FORMAT version, not yours. Absent = 1. Set `2` when you use `ui.buttons`. Older schemas keep loading. |
 
 ### 3.1 Several buttons — `ui.buttons`
@@ -238,7 +281,7 @@ properties of the SURFACE, not of the extension:
 | `order` | Sort order in the panel: lower first; equal values keep declaration order; 0 (unset) goes after every stated value. Applies to large and small buttons alike, across extensions. |
 | `kind` | `push` (default) · `stacked` · `pulldown`. Unknown values fall back to `push`. |
 | `items` | Entries of a `pulldown`. Ignored for other kinds. |
-| `name` / `tooltip` / `icon` / `command` | As in the single-button form. |
+| `name` / `tooltip` / `icon` / `command` / `args` | As in the single-button form. Every click is counted for the Statistics page by extension id and button name. |
 
 **`stacked`** — a small button. The host lays ALL small buttons of a panel into columns of three, the
 shape Revit's own stacked items make — across extensions, ordered by `order`, then extension id,
@@ -268,7 +311,69 @@ working manifest. Use whichever fits; declaring both is not an error, `ui.button
 
 ---
 
-## 4. C# project setup (NuGet — the easy way)
+## 4. A DLL extension — when sources are not enough
+
+### 4.1 Sources or a DLL? Decide first
+
+"Complex" alone is NOT a reason for a DLL. A button folder (§5) takes many classes and files, a page with its
+own commands (§6), helper code in `_shared\` of the tab, and third-party DLLs in `lib\` — no project, no .NET SDK,
+and every saved edit runs a moment later. Take a DLL extension only when one of these holds:
+
+| Need | Why sources cannot | |
+| --- | --- | --- |
+| A NuGet package with dependencies (ClosedXML, EPPlus, a database driver…) | sources compile against a fixed set; `lib\` takes single DLLs, not a dependency tree | DLL |
+| Native libraries (SQLite, SkiaSharp…) | only a build lays out `runtimes\win-x64\native\` | DLL |
+| Embedded resources, images or data compiled into the assembly | sources have no resources | DLL |
+| Closed code, or a team that builds and tests in Visual Studio / Rider with a debugger | sources are the code itself | DLL |
+| One or two extra libraries without dependencies of their own | — | sources + `lib\*.dll` |
+| Many commands, a big page, shared helpers | — | sources (several classes, `_shared\`) |
+
+Not sure → sources. A DLL extension is a `plugin.json` folder (§3): it is NOT a tab of button folders, it names its
+tab in `ui.tab`, and in the AnalyseTool pane it is a folder of its own.
+
+### 4.2 The folder
+
+The project lives IN the extension folder, next to `plugin.json` — the folder you develop in is the folder you
+ship (`PackExtension`, §7.1):
+
+```
+%LOCALAPPDATA%\AnalyseTool\extensions\acme.doors\
+    plugin.json          id, version, "build": "author", "entryAssembly": "Acme.Doors.dll", ui.tab / ui.panel / ui.buttons
+    Acme.Doors.csproj    the project (§4.3)
+    Commands\*.cs        your code: every IRevitTask class is a command acme.doors.<Class>
+    index.html           optional: a page (§6)
+    icon.png             optional: the icon of a button
+    2025\Acme.Doors.dll  the build for Revit 2025, with its dependencies and Acme.Doors.deps.json
+    2026\…  2027\…       one folder per Revit year you build
+    .git\                its version history (the year folders ARE versioned: the DLLs are the extension)
+```
+
+`plugin.json` of a DLL extension:
+
+```json
+{
+  "schema": 2,
+  "id": "acme.doors",
+  "name": "Doors",
+  "version": "1.0.0",
+  "description": "Door schedules and checks.",
+  "build": "author",
+  "entryAssembly": "Acme.Doors.dll",
+  "ui": {
+    "tab": "Acme",
+    "panel": "Doors",
+    "buttons": [
+      { "name": "Count doors", "tooltip": "Counts the doors of the model.", "icon": "glyph:E8A1", "command": "acme.doors.CountDoors" },
+      { "name": "Door table", "tooltip": "Opens the door table.", "icon": "glyph:E8A5", "entryHtml": "index.html", "dockable": false }
+    ]
+  }
+}
+```
+
+`"build": "author"` says the DLL is yours: AnalyseTool loads `<year>\<entryAssembly>` and never compiles the folder.
+No other project may sit below the folder (its sources would be swept into this one).
+
+### 4.3 The project
 
 ```
 dotnet add package AnalyseTool.Sdk
@@ -286,8 +391,14 @@ shipped inside packages during restore, so the SDK package cannot add them for y
     <TargetFramework Condition="'$(RevitVersion)' &lt; '2027'">net8.0-windows</TargetFramework>
     <TargetFramework Condition="'$(RevitVersion)' &gt;= '2027'">net10.0-windows</TargetFramework>
     <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Acme.Doors</RootNamespace>
     <AssemblyName>Acme.Doors</AssemblyName>
+    <!-- REQUIRED as soon as you use a NuGet package: a class library does not copy its packages to the
+         output otherwise. This copies them and writes Acme.Doors.deps.json, which AnalyseTool's loader reads
+         to find them (native ones in runtimes\win-x64\native\ too). Without it: FileNotFoundException in Revit. -->
+    <EnableDynamicLoading>true</EnableDynamicLoading>
     <!-- Build into <extension>\<year>\ — the layout a package uses, so the folder you develop in is
          the folder you ship, and builds for several Revit years coexist. -->
     <OutDir>$(MSBuildProjectDirectory)\$(RevitVersion)\</OutDir>
@@ -306,6 +417,8 @@ shipped inside packages during restore, so the SDK package cannot add them for y
       <PrivateAssets>all</PrivateAssets>
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
+    <!-- Your own packages: a normal reference, they are copied (EnableDynamicLoading) -->
+    <PackageReference Include="ClosedXML" Version="0.104.2" />
   </ItemGroup>
 </Project>
 ```
@@ -324,53 +437,69 @@ per year you ship.
 
 > **Critical:** the host owns `AnalyseTool.Sdk.dll`, the Revit API, and `Newtonsoft.Json`. The
 > extension's load context shares the host's copies (type identity), so **do not ship copies of those
-> DLLs**. With the NuGet package this is automatic. Deploy only your DLL + `plugin.json` (+ assets).
+> DLLs**. With the NuGet package this is automatic. Deploy only your DLL, its own dependencies, `plugin.json`
+> (+ assets).
+
+### 4.4 Build, load, check
+
+1. Build for the Revit you test in (`dotnet build -c Release -p:RevitVersion=2025`). AnalyseTool watches the folder:
+   a new DLL in `<year>\` reloads the extension by itself — no restart, Revit can stay open (the DLL is loaded from
+   its bytes, never locked).
+2. Check it loaded: `GetExtensions` over MCP (or the folder in the pane): `kind: "Dll"`, its `commands`, and
+   `errors` — "No build for Revit 2026" means no DLL in that year folder; an Sdk error means a newer Sdk than the host.
+3. Run a command: its button, or the command itself over MCP (`acme.doors.CountDoors`).
+4. Save a version (`SaveExtensionVersion`) when it works — the year folders are part of it.
+
+Over MCP there is no tool that creates a DLL extension: write `plugin.json`, the `.csproj` and the code with your own
+file tools into `%LOCALAPPDATA%\AnalyseTool\extensions\<id>\` (or a folder of the user's roots), build with
+`dotnet build`, then `GetExtensions`. `BuildExtension` and `CreateExtension` are for sources only.
+
+### 4.5 What the loader does — and what that means for your code
+
+- **Its own load context per extension**, collectible: a reload replaces it. `AnalyseTool.Sdk` and `Newtonsoft.Json`
+  are always AnalyseTool's copies; the Revit API is Revit's; every other assembly is resolved by `<entry>.deps.json`,
+  then looked up next to your DLL. Native libraries the same way (`runtimes\win-x64\native\`, or next to the DLL) —
+  those are loaded from their file and stay locked until Revit closes.
+- **Loaded from bytes**: `typeof(X).Assembly.Location` is EMPTY. Never find files "next to the DLL" by it — embed
+  them as resources (`<EmbeddedResource Include="Data\*.json" />` + `GetManifestResourceStream`), or put them in the
+  extension folder and let the page or the user pick them.
+- **Static state dies with a reload**: keep caches in memory only for what you can rebuild.
+- **No WPF window of your own on another thread**: a command returns data; for a user interface use a page (§6) —
+  it opens inside the AnalyseTool pane (`dockable: true`) or in a window, and calls your commands with `AT.invoke`.
+  A WPF window in code works on Revit's thread (inside `RunInRevitAsync`), but compiled XAML in a collectible
+  context is untested — prefer a page.
+- Debugging: attach Visual Studio / Rider to `Revit.exe`; the PDB next to the DLL is loaded with it.
 
 ---
 
-## 5. Host-built — the host builds the DLL (no project)
-
-An extension folder with C# sources in `src\` and no `.csproj` is compiled by the host when it loads.
-Write the sources, then **Reload** (or `ReloadExtensions` over MCP); the host does what a build would do:
+## 5. C# sources — AnalyseTool builds them (the default)
 
 ```
-<id>\
-    plugin.json            the id and the button; entryAssembly "<id>.dll" is added if missing
-    src\Command.cs         the sources — every .cs here compiles into ONE assembly
-    2025\<id>.dll          compiled by AnalyseTool's own Roslyn for the running Revit year
+Sheets.tab\
+    _shared\*.cs                 optional: C# every button of the tab compiles with
+    Numbering.panel\
+        Renumber.pushbutton\
+            bundle.json          name, tooltip, icon, "command": "Renumber" | "page": "index.html"
+            Renumber.cs          its C# — every *.cs of the folder (subfolders too) and _shared\ compile into ONE assembly
+            lib\*.dll            optional: further assemblies it references
+            .editor\*.csproj     optional, git-ignored: IntelliSense for VS / VS Code / Rider only
+            bin\2025\*.dll       the build, written by AnalyseTool (git-ignored)
 ```
 
-- **No .NET SDK, no NuGet, no build step** on the user's machine. The compiler is a library inside
-  the plugin, and the references are the Revit API, `AnalyseTool.Sdk` and `Newtonsoft.Json` the
-  running Revit already loaded. The price: only what those assemblies offer — no NuGet packages of
-  your own, no XAML/resources. Need those? Generate the project from §4.
-- **One Revit year per build.** The DLL is compiled against the running year's API (net8 for
-  2025/2026, net10 for 2027). When another Revit version loads the folder, or a file in `src\` is
-  newer than the build, the host compiles again on load — so a hand edit takes effect on Reload. A
-  compile error keeps the previous build loaded and shows up in `GetExtensionDiagnostics`.
-- **A `.csproj` anywhere in the folder means the author owns the build** — the host never compiles
-  such a folder.
+An extension of `plugin.json` keeps its C# in `src\` instead (and `"build": "host"`); everything else below is the same.
 
-Two forms are accepted:
-
-**Body form** (only when `src\` holds a single file) — just statements; `uiapp` / `uidoc` / `doc` are in scope, `return` any object.
-`System`, `System.Linq`, `System.Collections.Generic`, `Autodesk.Revit.DB` and `Autodesk.Revit.UI`
-are already imported; `using` directives you put on the FIRST lines of the body (before any
-statement) are lifted above the class — `using System.Text;` or `using static System.Math;` work.
-Unqualified `Min(a, b)` is LINQ's, not `Math.Min` — write `Math.Min` or add the static using:
-```csharp
-var walls = new FilteredElementCollector(doc)
-    .OfCategory(BuiltInCategory.OST_Walls).WhereElementIsNotElementType().GetElementCount();
-return new { walls };
-```
-It is wrapped into a class named `Script`, so the command is `<id>.Script`.
-
-**Class form** — one or more full `IRevitTask` classes (as in §2), for your own command names,
-`InputType`/`OutputType` and metadata. Prefer it.
-
-> Commands saved over MCP with the former `SaveAsCommand` are host-built folders like this one and
-> keep loading. Folders older still kept loose `.cs` next to `plugin.json`; the host moves them into
-> `src\` on the first load and builds them; command names stay the same.
+- **No .NET SDK, no NuGet, no build step.** References: the Revit API of the running Revit,
+  `AnalyseTool.Sdk`, `Newtonsoft.Json`, the .NET framework and `lib\*.dll`. The implicit usings of an
+  SDK-style project (`System`, `System.Linq`, `System.Collections.Generic`, `System.IO`, `System.Threading.Tasks`…)
+  are on.
+- **Save = reload.** AnalyseTool watches the folder: a saved `.cs` (or `bundle.json`) is compiled and the
+  commands replaced a moment later — the button runs the new code. A change in `_shared\` rebuilds every button of
+  the tab. The build is cached by a hash of the sources, so a start of Revit with unchanged code compiles nothing.
+- **A compile error keeps the last good build running** and is reported with file, line and column
+  (the «!» on the tile in the pane, `BuildExtension` / `GetExtensions` over MCP).
+- **Full classes only**: one or more `IRevitTask` classes (as in §2), with their command names, `InputType` /
+  `OutputType` and metadata — what «New button» creates. A file of bare statements is not a command (it does not
+  compile); for a throwaway snippet use `ExecuteCode` over MCP instead.
 
 ---
 
@@ -382,11 +511,16 @@ The host opens your `index.html` in a WebView and injects `window.AT`. Any frame
 // Call any registered command (built-in or from any extension). Returns a Promise.
 const res = await window.AT.invoke("acme.doors.CountDoors", /* optional payload */ {});
 
-// Discover what you can call (name, source, description, payload schema, flags):
-const { commands } = await window.AT.invoke("GetCommands");
+// Discover the extensions and their commands (ids, descriptions, load errors):
+const { extensions } = await window.AT.invoke("GetExtensions");
 ```
 - `invoke` is id-correlated, so concurrent calls are fine; it **resolves** with the result and
-  **rejects** with the error message.
+  **rejects** with an `Error` whose `message` says why and whose `code` is the error code (`not_found`, `failed`, …).
+- **The names in the result are the C# names, as written** (Newtonsoft, no renaming): a result class
+  `SheetListResult { string Title; List<SheetInfo> Sheets }` arrives as `{ "Title": …, "Sheets": [ { "Number": … } ] }`,
+  an anonymous `new { title, count }` as `{ "title": …, "count": … }`. Read them in the page with exactly those names
+  (`result.Sheets.map(…)`) — `result.sheets` is `undefined`. The payload you SEND is matched without regard to case.
+  Prefer a named result class with `OutputType` (§8) and read its PascalCase names.
 - Built with a framework: set Vite `base: "./"` (relative assets) and ship `dist` next to `plugin.json`.
 
 ### Your page is a separate application
@@ -410,72 +544,81 @@ page sees only `window.AT`.
 
 ---
 
-## 7. Deploy & reload
+## 7. Folders, reload and versions
 
 ```
-%LOCALAPPDATA%\AnalyseTool\extensions\<id>\
-    plugin.json
-    2025\<YourExt>.dll   (C# — one folder per Revit year)
-    src\*.cs             (sources without a project — the host builds them, §5)
-    index.html           (UI)
-    icon.png             (optional)
+%LOCALAPPDATA%\AnalyseTool\extensions\            your own buttons (or any folder added in the pane › Folders of buttons)
+    Sheets.tab\Numbering.panel\Renumber.pushbutton\   one button: bundle.json, *.cs, index.html, AGENTS.md, CLAUDE.md, .git\
+    acme.doors\                                    an extension of plugin.json (a DLL one, or an older folder)
+        plugin.json, src\*.cs or 2025\<YourExt>.dll, index.html, .git\
+%LOCALAPPDATA%\AnalyseTool\extensions-dist\<id>\  installed packages (.zip, plugin.json)
 ```
-- The extension folder sits DIRECTLY under a source root — the Revit year is a subfolder INSIDE it,
-  never above it. This is the same layout a published package has, so the folder you develop in is
-  the one you zip, and builds for several Revit years sit side by side.
-- The host picks the running year's build and falls back to a DLL in the folder root, so a hand-made
-  single-year extension works without year folders. UI is version-independent and always lives
-  in the root.
-- Changed code/manifest → **Reload** on the ribbon. No restart.
-- A brand-new ribbon button needs a **Revit restart** the first time.
+- A tab folder and an extension folder sit DIRECTLY under a root — a Revit year is a subfolder INSIDE a DLL
+  extension, never above it.
+- **No Reload needed:** a changed file reloads its button, and ribbon buttons appear, change and disappear
+  without restarting Revit.
+- **Versions.** Each button folder (and each extension folder) is a git repository. The user saves a version with a
+  message, sees the history and the diff, restores a version (or one file — unsaved work is saved as a version
+  first, so nothing is lost) and can **pin** a button to a version: it runs that version's code whatever the files
+  say. Over MCP: `SaveExtensionVersion`, `GetExtensionVersions`, `GetExtensionDiff`, `RestoreExtensionVersion`,
+  `PinExtensionVersion` — the id of a button of a tab is `<tab>.<button>`. Do not run git yourself in the folder
+  unless asked; never commit `bin\` or `.editor\`. `_shared\` of a tab has no history of its own.
 
-### 7.0 Migrating an extension from the OLD layout
+### 7.0 Migrating buttons into tabs
 
-If you are asked to update an existing extension, check which layout it uses first. The old one put
-the Revit year **above** the extension; the current one puts it **inside**:
+Check the layout first. A folder `<Name>.pushbutton\` with a `bundle.json` is the current layout (§1.1). A folder
+with a `plugin.json` is the older one — AnalyseTool 1.x, or written by hand: it still loads (in the pane it is a
+section of «Older buttons»), but every new button goes into a tab. Move a button over when you change it anyway.
 
-```
-OLD (deprecated, still loads)          NEW
-extensions\2025\acme.doors\            extensions\acme.doors\
-    plugin.json                            plugin.json          <- ONE copy
-    Acme.Doors.dll                         index.html           <- ONE copy
-    index.html                             icon.png
-extensions\2026\acme.doors\                2025\Acme.Doors.dll
-    plugin.json      (duplicate)           2026\Acme.Doors.dll
-    Acme.Doors.dll
-    index.html       (duplicate)
-```
+**With AnalyseTool** (the user, or you over MCP) — one button at a time:
 
-Rules for the conversion — they cover every case:
+- Pane › «Older buttons» › right-click the button › ✎ › **Move to…** › a tab and a panel.
+- Over MCP: `MoveExtensionButton { id: "<old id>", button: "<its name>", panel: "<panel>", toId: "<tab>.tab", before? }`
+  (`ListRevitVersions`/`GetExtensions` show what exists; `CreateExtensionFolder { name }` makes a tab).
 
-1. **DLLs** move into a `<year>\` subfolder of the extension, one per Revit version.
-2. **Everything else** (`plugin.json`, `index.html`, `ui/`, `icon.png`, assets) goes
-   in the extension root, exactly ONCE. The old layout duplicated these per year; they are
-   version-independent, so collapse them to a single copy. If the duplicates differ, the newest wins
-   — say so rather than guessing silently.
-3. **`plugin.json` needs no change.** The year folders are the version declaration. If an old
-   manifest still carries a `targetRevit` field, DELETE it — it is not read.
-4. **The csproj** gets `<OutDir>$(MSBuildProjectDirectory)\$(RevitVersion)\</OutDir>` and the
-   `RevitVersion`-driven TFM/packages from §4, so the build writes into the right subfolder itself.
-   Remove any post-build copy step that targeted `extensions\<year>\<id>\`.
+What the move does:
 
-Do NOT delete the old folder as part of the migration — leave that to the user; both layouts load,
-so nothing breaks while both exist.
+| From the `plugin.json` folder | To `<Tab>.tab\<Panel>.panel\<Name>.pushbutton\` |
+| --- | --- |
+| The button entry of `ui.buttons` | `bundle.json`: `name`, `tooltip`, `icon`, `args`, `input`, `ribbon`, `pane`, `dockable` as they were; `command` becomes the class name only; `entryHtml` becomes `page`; `tab`/`panel` are the folders |
+| The C# file of its command and of every command its page calls (`AT.invoke('<old id>.X')`) | Moved; COPIED while another button of the old folder still uses it |
+| C# files with no command (helpers) | Copied |
+| Its page | `index.html`; every `'<old id>.X'` becomes `'<tab>.<button>.X'` |
+| Its icon file | Copied |
+| The old folder | Saves a version; when no button and no C# is left in it, it goes to the AnalyseTool trash with its history |
+
+The new folder starts its own history. After the move:
+
+1. `BuildExtension { id: "<tab>.<button>" }` — no errors?
+2. Files the page loads itself (its own `.css`, `.js`, images) are NOT moved: copy them next to `index.html`.
+3. Helpers copied into several buttons: put ONE copy into `<Tab>.tab\_shared\` and delete the copies — every button
+   of the tab compiles with `_shared\`.
+4. Tell the user what moved and what stayed (`GetExtensions` for the old folder).
+
+**By hand** — the same, without the tool: create the folders, write `bundle.json` from the entry as in the table,
+put the `.cs` of the command next to it (one class per button is the rule; shared code to `_shared\`), rename the
+`AT.invoke` calls of the page, then remove the entry and the files from the old folder. Saving reloads both.
+
+**What stays a `plugin.json` folder:** a DLL extension (its commands live in its project, §4), an installed package
+(its author's updates would undo a change) and AnalyseTool's own buttons.
+
+**The oldest layout** `extensions\<year>\<id>\` (the year ABOVE the extension) still loads too. To fix it, move the
+year inside — `extensions\<id>\<year>\*.dll`, everything else (`plugin.json`, pages, icons) once in `<id>\`; if the
+duplicates differ, the newest wins — say so. Leave deleting the old folders to the user.
 
 ### 7.0a Releasing from GitHub
 
-A C# extension created by the template ships `.github/workflows/ci.yml`. It builds every Revit year
-and, on a `v*` tag, publishes the packed zip as a GitHub Release — the same zip
-`updateFeed` points at, so tagging IS the release:
+A DLL extension in a GitHub repository can build every Revit year and, on a `v*` tag, publish the packed zip
+as a GitHub Release — the same zip `updateFeed` points at, so tagging IS the release. Add the workflow of §7.1
+as `.github/workflows/release.yml`:
 
 ```
 dotnet build -c Release -t:PackExtension     # the same thing, locally
 git tag v1.0.0 && git push --tags            # and on GitHub, with a Release attached
 ```
 
-The tag must match `version` in `plugin.json`; the workflow fails the build otherwise, because a
-mismatch would leave the update badge in the Extensions window permanently wrong. Delete the workflow if you
-distribute another way — nothing else depends on it.
+The tag must match `version` in `plugin.json`; `PackExtension` fails the build otherwise, because a
+mismatch would leave the update badge permanently wrong.
 
 ### 7.1 Publish (optional)
 
@@ -538,86 +681,42 @@ then refuses to guess which one is the package.
 
 ### 7.2 Doing all of this yourself (over MCP)
 
-Everything above assumes a person copies files and clicks Reload. If you are connected over MCP you
-can run the whole loop, because the host exposes it as commands.
+Connected over MCP you run the whole loop yourself — AnalyseTool exposes it as tools:
 
-**Gate first.** All of this requires **C# code execution** to be ON in AnalyseTool Settings. While it
-is off these tools are not merely refused — they are not in `tools/list` at all, so if you cannot see
-them, ask the user to turn the setting on. Only a person can: the command that flips it is hidden
-from MCP on purpose, so you cannot grant yourself code execution.
-
-The loop, and what each step answers:
-
-| Step | Command | What comes back |
+| Step | Tool | What comes back |
 | --- | --- | --- |
-| Learn the rules | `GetAuthoringGuide` | This document. Call it first — it is not otherwise reachable over MCP, and everything below assumes it. |
-| Try it | `ExecuteRevitCode { code, description? }` | The snippet's own return value. Nothing is persisted. On a compile failure, `{ error, diagnostics }` — read the diagnostics and fix the code; no human relays them. |
-| Give it a form | `SaveExtensionUi { id, name, files, … }` | `{ ok, id, directory, entryHtml, files, error }` |
-| Tidy the ribbon | `UpdateExtensionManifest { id, name?, tab?, panel?, removeButton? }` | The rewritten manifest |
-| Find out why | `GetExtensionDiagnostics` | Per extension: `kind`, `zone`, `enabled`, `compatible`, `error` if it failed to compile or load, and `shadowedBy` when another folder claimed the same id first |
-| Apply | `ReloadExtensions` | Only needed for changes made another way — `SaveExtensionUi` reloads by itself |
+| Learn the rules | `GetAuthoringGuide` | This document. |
+| See what exists | `GetExtensions` | Every extension: id, folder, kind (`Source`/`Dll`/`Page`), commands, load errors, compiler diagnostics, pinned version. |
+| Which Revit | `ListRevitVersions` | The open Revit versions; every other tool takes `"revit": "2026"`, without it the Revit used last. |
+| Start a button | `CreateExtension { name, description?, template?, tab?, panel? }` | `<Tab>.tab\<Panel>.panel\<Name>.pushbutton\` (the tab is made when it is new) with `<Class>.cs` that compiles and its first version; id `<tab>.<button>`. |
+| Start a tab | `CreateExtensionFolder { name, panel? }` | An empty tab `<Name>.tab\`, id `<name>.tab`. |
+| Add a button to a tab | `AddExtensionButton { id: "<name>.tab", name, description?, template?, panel? }` | As `CreateExtension`, in that tab. |
+| Organise | `SetExtensionPanel { id: "<name>.tab", panel?, name }` (add or rename a panel), `MoveExtensionButton { id: "<name>.tab", button, panel, before?, toId? }` | Another panel or another tab: its folder moves with its history; in another tab its id changes and its page follows. From a `plugin.json` folder, `toId: "<name>.tab"` migrates the button (§7.0). |
+| Rename | `UpdateExtensionFolder { id: "<name>.tab", name }` (the tab), `UpdateExtensionButton { id, button, name, tooltip?, dockable? }` | `bundle.json` only — folders, ids and commands stay. |
+| Run a new command | `RunCommand { name, payload?, revit? }` | Runs any command by name — also one your tool list does not show yet (a client that ignores `tools/list_changed`). |
+| Read / write code | `ListExtensionFiles`, `ReadExtensionFile`, `WriteExtensionFile { id, path, content }` | Writing reloads at once; the answer carries the compiler diagnostics. |
+| Check it | `BuildExtension { id }` | `success` and diagnostics with file/line/column. |
+| Try it | the command itself (`<id>.<Command>`), or `ExecuteCode` for a throwaway snippet | Its result. |
+| Keep it | `SaveExtensionVersion { id, message }` | The new version (null when nothing changed). |
+| History | `GetExtensionVersions`, `GetExtensionDiff { id, from?, to? }`, `RestoreExtensionVersion`, `PinExtensionVersion` | Versions, diffs, restore and pin. |
 
-**There is no command that saves C# over MCP.** `ExecuteRevitCode` is for trying things out. Code
-worth keeping becomes an extension: generate the C# project (§4) for the user to build, or — if you
-can write files in the extensions folder — put the sources in `src\` (§5) and call `ReloadExtensions`.
-Overwrite only replaces a folder these commands created (`plugin.json`, page files, `src\*.cs`, the
-host's own `<year>\<id>.dll` — nothing else); anything else, a `.csproj` above all, is refused, so you
-cannot flatten someone's hand-built extension by picking its id.
-
-**A save for an existing id goes to that extension's OWN folder** — leave `targetRoot` empty and it
-resolves there, wherever it is. This matters most for a command that did not come from this machine:
-a team keeps its commands in a shared folder, everyone adds it as a source, and fixing one has to fix
-THAT copy. Naming a different root instead leaves the broken original where the team can see it and
-adds a second folder with the same id, one of which then silently wins.
-
-So when the result's `directory` is not the user's own folder, **say so**: a fix in a shared folder is
-everyone's fix, and that is their call to make, not yours.
-
-**A command WITH a form**: save the page under the SAME `id` as the extension that holds the command —
-`SaveExtensionUi { id: "niko.sheets", files: [{ name: "index.html", content: … }] }` — and the page
-calls it with `AT.invoke("niko.sheets.CreateSheets", { … })`. `GetCommands` lists the exact names.
-
-**The ribbon button follows one rule: if the extension has a page, the button OPENS the page;
-if it has none, the button RUNS the command.** So adding a page makes the button open the form — the
-host decides by whether `ui.button.command` is set, and adding a page clears it. `SaveExtensionUi`
-MERGES into the existing `plugin.json` rather than replacing it, so the command side and any vendor
-metadata already there stay.
-
-Files are written flat into the extension folder, so `SaveExtensionUi` takes hand-authored
-HTML/CSS/JS — plain `window.AT.invoke` as in §6, no build step. A framework project with an
-`assets/` tree is not this: that is a folder a person builds and installs.
-
-**One extension, many commands — do this by default.** Each extension gets at most ONE ribbon button
-(the host keys them by extension id), so ten commands in ten extensions put ten buttons on the
-ribbon. One DLL — a project's, or every `.cs` in `src\` — holds as many commands as you like, and they
-share the extension's id: `niko.sheets.CreateSheets`, `niko.sheets.RenumberSheets`, and so on.
-`UpdateExtensionManifest { id, removeButton: true }` takes an extension off the ribbon entirely
-without touching its code, for a ribbon that has already collected too much.
-
-`overwrite` is asked of the FILE, not the folder: `SaveExtensionUi` refuses to replace a file that is
-already there unless you pass it.
-
-**A command with no button is still a command.** It is callable from MCP and from any page via
-`AT.invoke` — but a person in Revit can only reach it through a ribbon button or a page. So decide by
-who runs it: commands an agent or a page calls need no button; a command a PERSON runs needs either
-its own button (no arguments — the click runs it and shows the result) or a page that collects its
-input and calls it. A ribbon click has no arguments to give, so **a command that takes input belongs
-behind a page**, not behind a bare button.
-
-**Where saves land is also the user's call.** With no `targetRoot`, `SaveExtensionUi` writes into
-the folder chosen in Extensions → Folders scanned (tagged `AI saves here`), which is the built-in dev
-root until the user picks another. Leave `targetRoot` empty unless the user names a folder — passing
-the default explicitly overrides a choice they made on purpose.
-
-**A brand-new ribbon button needs one Revit restart** to appear, as in §7. The page and the commands
-are reachable immediately after the reload — you do not have to wait to test them.
+- **One button, one folder.** A button folder may hold several `IRevitTask` classes (its page can call each:
+  `sheets.renumber.Preview`, `sheets.renumber.Apply`); code several buttons need goes to `_shared\` of the tab.
+- **A command that takes input belongs behind a page.** A ribbon click has no arguments: give such a command
+  a page (`template: CommandWithPage`) that collects the input and calls it with `AT.invoke`.
+- **Shared folders are shared.** When an extension's folder is not the user's own (a network folder added in
+  Settings), say so before changing it: a fix there is everyone's fix.
+- Save a version after a change that works, with a message that says what changed — that is what the user
+  will scroll through when something breaks.
 
 ---
 
 ## 8. Rules — ALWAYS / NEVER
 
-- **ALWAYS** generate a C# project (`.dll`) for an extension a person will install. Host-built
-  sources (§5) are for a machine without a .NET SDK.
+- **ALWAYS** write C# sources in the button folder (§5) unless §4.1 says a DLL: NuGet packages with dependencies,
+  native libraries, embedded resources, closed code. "Big" or "complex" alone is not a reason.
+- **ALWAYS** set `<EnableDynamicLoading>true</EnableDynamicLoading>` in the project of a DLL extension that uses any
+  NuGet package (§4.3) — else its dependencies are not in `<year>\` and the command fails in Revit.
 - **ALWAYS** touch the Revit model only inside `RunInRevitAsync`. Open transactions there.
 - **ALWAYS** use a lean input record for `InputType` (only the fields the caller sends) and put a
   `[System.ComponentModel.Description("…")]` on each field. Do **not** reuse rich/nested domain models —
@@ -653,11 +752,11 @@ model) in the payload or from your own settings file, and run the call **outside
 
 ## 10. Checklist for a generated extension
 
-- [ ] A C# project (`.dll`) for anything a person installs; host-built sources (§5) only where there is no .NET SDK.
-- [ ] `plugin.json` with `id` (+ `entryAssembly` for C#, or none for UI-only).
-- [ ] The csproj builds into `<extension>\<year>\` and derives its TFM from `RevitVersion` (§4).
+- [ ] A button folder `<Tab>.tab\<Panel>.panel\<Name>.pushbutton\` with `bundle.json` and its `*.cs` (§1.1, §5); a C# project only when §4.1 says so.
+- [ ] A DLL extension: `plugin.json` with `id`, `"build": "author"`, `entryAssembly`, `ui.tab` (§4.2).
+- [ ] Its csproj builds into `<extension>\<year>\`, derives its TFM from `RevitVersion`, has `EnableDynamicLoading` when it uses NuGet packages, and ships no copy of the Sdk, the Revit API or Newtonsoft (§4.3).
 - [ ] C#: one or more `IRevitTask` classes; model access only in `RunInRevitAsync`.
 - [ ] `[RevitCommand]` with a clear `Description`; `ReadOnly`/`Destructive` set correctly; `InputType`
       for commands that take arguments; `OutputType` for what they return (SDK 1.2+).
 - [ ] UI: `index.html` calling `window.AT.invoke(...)`; `base: "./"` if framework-built.
-- [ ] Tell the user the deploy path and that they click **Reload** on the ribbon (or restart for a new button).
+- [ ] Tell the user where the folder is; a saved file reloads by itself, and the button appears without a restart.
